@@ -1,0 +1,623 @@
+import math
+import time
+import random
+
+# ==============================================================================
+# 1. BITBOARD CONSTANTS & PRECOMPUTED LOOKUP TABLES
+# ==============================================================================
+
+WIN_MASKS = (
+    0b000000111, 0b000111000, 0b111000000,  # Rows
+    0b001001001, 0b010010010, 0b100100100,  # Cols
+    0b100010001, 0b001010100               # Diags
+)
+
+CELL_WEIGHTS = (3, 2, 3, 2, 4, 2, 3, 2, 3)
+
+IS_WIN = [False] * 512
+POS_SCORE = [0] * 512
+WIN_MOVES_MASK = [0] * 512
+BOARD_EVAL = [[0] * 512 for _ in range(512)]
+IS_DEAD = [[False] * 512 for _ in range(512)]
+VALID_MOVES_LUT = [[] for _ in range(512)]
+
+for mask in range(512):
+    for w in WIN_MASKS:
+        if (mask & w) == w:
+            IS_WIN[mask] = True
+            break
+    for i in range(9):
+        if mask & (1 << i):
+            POS_SCORE[mask] += CELL_WEIGHTS[i]
+        else:
+            VALID_MOVES_LUT[mask].append(i)
+            if IS_WIN[mask | (1 << i)]:
+                WIN_MOVES_MASK[mask] |= (1 << i)
+
+for m0 in range(512):
+    for m1 in range(512):
+        if m0 & m1:
+            continue
+        score = (POS_SCORE[m0] - POS_SCORE[m1]) * 5
+        can0 = False
+        can1 = False
+
+        for w in WIN_MASKS:
+            h0 = (m0 & w) != 0
+            h1 = (m1 & w) != 0
+            if not h1:
+                can0 = True
+                c0 = bin(m0 & w).count("1")
+                if c0 == 2:
+                    score += 32
+                elif c0 == 1:
+                    score += 6
+            if not h0:
+                can1 = True
+                c1 = bin(m1 & w).count("1")
+                if c1 == 2:
+                    score -= 32
+                elif c1 == 1:
+                    score -= 6
+
+        BOARD_EVAL[m0][m1] = score
+        if not can0 and not can1:
+            IS_DEAD[m0][m1] = True
+
+# Zobrist Hashing for Transposition Table
+random.seed(987654321)
+ZOBRIST_CELL = [[[random.getrandbits(64) for _ in range(9)] for _ in range(9)] for _ in range(2)]
+ZOBRIST_ACTIVE = [random.getrandbits(64) for _ in range(10)]
+ZOBRIST_TURN = random.getrandbits(64)
+
+INF = 10_000_000
+WIN_VAL = 1_000_000
+
+
+# ==============================================================================
+# 2. ULTRA-FAST BITBOARD GAME STATE
+# ==============================================================================
+
+class UltraState:
+    __slots__ = (
+        'p0', 'p1', 'macro0', 'macro1', 'macro_full',
+        'active', 'turn', 'zobrist', 'ply'
+    )
+
+    def __init__(self, starting_turn=0):
+        # turn 0 = X, turn 1 = O
+        self.p0 = [0] * 9
+        self.p1 = [0] * 9
+        self.macro0 = 0
+        self.macro1 = 0
+        self.macro_full = 0
+        self.active = 9
+        self.turn = starting_turn
+        self.zobrist = ZOBRIST_TURN if starting_turn == 1 else 0
+        self.ply = 0
+
+    def clone(self):
+        s = UltraState.__new__(UltraState)
+        s.p0 = self.p0[:]
+        s.p1 = self.p1[:]
+        s.macro0 = self.macro0
+        s.macro1 = self.macro1
+        s.macro_full = self.macro_full
+        s.active = self.active
+        s.turn = self.turn
+        s.zobrist = self.zobrist
+        s.ply = self.ply
+        return s
+
+    def is_terminal(self):
+        if IS_WIN[self.macro0]:
+            return 1   # X wins
+        if IS_WIN[self.macro1]:
+            return -1  # O wins
+        if self.macro_full == 0x1FF:
+            return 0   # Draw
+        return None
+
+    def get_moves(self):
+        if self.active < 9 and not (self.macro_full & (1 << self.active)):
+            b = self.active
+            occ = self.p0[b] | self.p1[b]
+            return [(b, c) for c in VALID_MOVES_LUT[occ]]
+
+        moves = []
+        open_b = (~self.macro_full) & 0x1FF
+        while open_b:
+            lsb = open_b & -open_b
+            b = lsb.bit_length() - 1
+            occ = self.p0[b] | self.p1[b]
+            for c in VALID_MOVES_LUT[occ]:
+                moves.append((b, c))
+            open_b ^= lsb
+        return moves
+
+    def make_move(self, b, c):
+        bit = 1 << c
+        b_bit = 1 << b
+        prev = (
+            self.p0[b], self.p1[b],
+            self.macro0, self.macro1, self.macro_full,
+            self.active, self.zobrist, self.ply
+        )
+
+        self.zobrist ^= ZOBRIST_CELL[self.turn][b][c] ^ ZOBRIST_ACTIVE[self.active]
+
+        if self.turn == 0:
+            self.p0[b] |= bit
+            if IS_WIN[self.p0[b]]:
+                self.macro0 |= b_bit
+                self.macro_full |= b_bit
+            elif IS_DEAD[self.p0[b]][self.p1[b]]:
+                self.macro_full |= b_bit
+        else:
+            self.p1[b] |= bit
+            if IS_WIN[self.p1[b]]:
+                self.macro1 |= b_bit
+                self.macro_full |= b_bit
+            elif IS_DEAD[self.p0[b]][self.p1[b]]:
+                self.macro_full |= b_bit
+
+        self.active = c if not (self.macro_full & (1 << c)) else 9
+        self.zobrist ^= ZOBRIST_ACTIVE[self.active] ^ ZOBRIST_TURN
+        self.turn ^= 1
+        self.ply += 1
+        return prev
+
+    def unmake_move(self, b, c, prev):
+        self.turn ^= 1
+        (
+            self.p0[b], self.p1[b],
+            self.macro0, self.macro1, self.macro_full,
+            self.active, self.zobrist, self.ply
+        ) = prev
+
+    def empty_cells_count(self):
+        count = 0
+        open_b = (~self.macro_full) & 0x1FF
+        while open_b:
+            lsb = open_b & -open_b
+            b = lsb.bit_length() - 1
+            occ = self.p0[b] | self.p1[b]
+            count += 9 - bin(occ).count("1")
+            open_b ^= lsb
+        return count
+
+    def evaluate_static(self):
+        if IS_WIN[self.macro0]:
+            return WIN_VAL if self.turn == 0 else -WIN_VAL
+        if IS_WIN[self.macro1]:
+            return WIN_VAL if self.turn == 1 else -WIN_VAL
+        if self.macro_full == 0x1FF:
+            return 0
+
+        score = BOARD_EVAL[self.macro0][self.macro1] * 28
+
+        open_b = (~self.macro_full) & 0x1FF
+        while open_b:
+            lsb = open_b & -open_b
+            b = lsb.bit_length() - 1
+            score += BOARD_EVAL[self.p0[b]][self.p1[b]] * CELL_WEIGHTS[b]
+            open_b ^= lsb
+
+        rel = score if self.turn == 0 else -score
+        if self.active == 9:
+            rel += 145
+        return rel
+# ==============================================================================
+# 3. PUCT MONTE CARLO TREE SEARCH
+# ==============================================================================
+
+class MCTSNode:
+    __slots__ = ('parent', 'move', 'children', 'wins', 'visits', 'prior', 'untried')
+
+    def __init__(self, parent=None, move=None, prior=0.0, untried=None):
+        self.parent = parent
+        self.move = move
+        self.children = []
+        self.wins = 0.0
+        self.visits = 0
+        self.prior = prior
+        self.untried = untried if untried is not None else []
+
+    def uct_select(self, c_puct=1.41):
+        log_parent = math.sqrt(self.visits)
+        best_score = -1e18
+        best_child = None
+        for child in self.children:
+            q = (child.wins / child.visits) if child.visits > 0 else 0.0
+            u = c_puct * child.prior * (log_parent / (1 + child.visits))
+            score = q + u
+            if score > best_score:
+                best_score = score
+                best_child = child
+        return best_child
+
+
+class MCTSBrain:
+    def compute_priors(self, state, moves):
+        my_b = state.p0 if state.turn == 0 else state.p1
+        op_b = state.p1 if state.turn == 0 else state.p0
+        my_macro = state.macro0 if state.turn == 0 else state.macro1
+        weights = []
+        total = 0.0
+
+        for b, c in moves:
+            w = float(CELL_WEIGHTS[c])
+            bit = 1 << c
+            if IS_WIN[my_b[b] | bit]:
+                w += 40.0
+                if IS_WIN[my_macro | (1 << b)]:
+                    w += 500.0
+            if IS_WIN[op_b[b] | bit]:
+                w += 25.0
+            if state.macro_full & (1 << c):
+                w *= 0.25
+            weights.append(w)
+            total += w
+
+        if total <= 0:
+            p = 1.0 / len(moves)
+            return [p] * len(moves)
+        return [w / total for w in weights]
+
+    def fast_rollout(self, state):
+        for _ in range(85):
+            term = state.is_terminal()
+            if term is not None:
+                return term
+
+            if state.active < 9 and not (state.macro_full & (1 << state.active)):
+                b = state.active
+            else:
+                open_b = (~state.macro_full) & 0x1FF
+                choices = []
+                while open_b:
+                    lsb = open_b & -open_b
+                    choices.append(lsb.bit_length() - 1)
+                    open_b ^= lsb
+                b = random.choice(choices)
+
+            occ = state.p0[b] | state.p1[b]
+            my_mask = state.p0[b] if state.turn == 0 else state.p1[b]
+            op_mask = state.p1[b] if state.turn == 0 else state.p0[b]
+            empty = (~occ) & 0x1FF
+
+            win_c = WIN_MOVES_MASK[my_mask] & empty
+            if win_c:
+                c = (win_c & -win_c).bit_length() - 1
+            else:
+                blk_c = WIN_MOVES_MASK[op_mask] & empty
+                if blk_c:
+                    c = (blk_c & -blk_c).bit_length() - 1
+                else:
+                    valid = VALID_MOVES_LUT[occ]
+                    safe = [mv for mv in valid if not (state.macro_full & (1 << mv))]
+                    c = random.choice(safe if safe else valid)
+
+            state.make_move(b, c)
+
+        ev = state.evaluate_static()
+        if state.turn == 1:
+            ev = -ev
+        return math.tanh(ev / 600.0)
+
+    def search(self, root_state, stop_time):
+        moves = root_state.get_moves()
+        if len(moves) == 1:
+            return moves[0], 1
+
+        priors = self.compute_priors(root_state, moves)
+        root = MCTSNode(untried=list(zip(moves, priors)))
+        simulations = 0
+
+        while time.perf_counter() < stop_time:
+            node = root
+            sim_state = root_state.clone()
+
+            while not node.untried and node.children:
+                node = node.uct_select()
+                sim_state.make_move(*node.move)
+
+            if node.untried and sim_state.is_terminal() is None:
+                move, prior = node.untried.pop()
+                sim_state.make_move(*move)
+                next_moves = sim_state.get_moves()
+                next_priors = self.compute_priors(sim_state, next_moves) if next_moves else []
+                child = MCTSNode(
+                    parent=node,
+                    move=move,
+                    prior=prior,
+                    untried=list(zip(next_moves, next_priors))
+                )
+                node.children.append(child)
+                node = child
+
+            outcome_x = self.fast_rollout(sim_state)
+
+            curr_turn = sim_state.turn
+            while node is not None:
+                node.visits += 1
+                mover_is_x = (curr_turn == 1)
+                val = outcome_x if mover_is_x else -outcome_x
+                node.wins += (val + 1.0) * 0.5
+                curr_turn ^= 1
+                node = node.parent
+
+            simulations += 1
+
+        if not root.children:
+            return moves[0], simulations
+
+        best_child = max(root.children, key=lambda ch: ch.visits)
+        return best_child.move, simulations
+# ==============================================================================
+# 4. EXACT ALPHA-BETA SOLVER
+# ==============================================================================
+
+class AlphaBetaSolver:
+    def __init__(self):
+        self.tt = {}
+        self.killers = [[None, None] for _ in range(85)]
+        self.history = [[[0] * 9 for _ in range(9)] for _ in range(2)]
+        self.nodes = 0
+        self.timeout = False
+
+    def order_moves(self, state, moves, tt_move, ply):
+        my_b = state.p0 if state.turn == 0 else state.p1
+        op_b = state.p1 if state.turn == 0 else state.p0
+        my_macro = state.macro0 if state.turn == 0 else state.macro1
+        k1, k2 = self.killers[ply]
+        hist = self.history[state.turn]
+
+        def score(m):
+            if m == tt_move:
+                return 10_000_000
+            b, c = m
+            s = hist[b][c]
+            bit = 1 << c
+            if IS_WIN[my_b[b] | bit]:
+                if IS_WIN[my_macro | (1 << b)]:
+                    return 9_000_000
+                s += 60_000
+            if IS_WIN[op_b[b] | bit]:
+                s += 35_000
+            if state.macro_full & (1 << c):
+                s -= 20_000
+            if m == k1:
+                s += 15_000
+            elif m == k2:
+                s += 12_000
+            s += CELL_WEIGHTS[c] * 100
+            return s
+
+        moves.sort(key=score, reverse=True)
+        return moves
+
+    def negamax(self, state, depth, alpha, beta, ply, stop_time):
+        if (self.nodes & 2047) == 0 and time.perf_counter() >= stop_time:
+            self.timeout = True
+            return 0
+        self.nodes += 1
+
+        if IS_WIN[state.macro0]:
+            return (WIN_VAL - ply) if state.turn == 0 else -(WIN_VAL - ply)
+        if IS_WIN[state.macro1]:
+            return (WIN_VAL - ply) if state.turn == 1 else -(WIN_VAL - ply)
+        if state.macro_full == 0x1FF:
+            return 0
+
+        alpha_orig = alpha
+        entry = self.tt.get(state.zobrist)
+        tt_move = None
+        if entry is not None:
+            t_depth, t_flag, t_val, tt_move = entry
+            if t_depth >= depth and ply > 0:
+                if t_flag == 0:
+                    return t_val
+                elif t_flag == 1:
+                    alpha = max(alpha, t_val)
+                elif t_flag == 2:
+                    beta = min(beta, t_val)
+                if alpha >= beta:
+                    return t_val
+
+        if depth <= 0:
+            return state.evaluate_static()
+
+        moves = state.get_moves()
+        if not moves:
+            return 0
+
+        moves = self.order_moves(state, moves, tt_move, ply)
+        best_val = -INF
+        best_move = moves[0]
+
+        for idx, move in enumerate(moves):
+            prev = state.make_move(*move)
+            if idx == 0:
+                val = -self.negamax(state, depth - 1, -beta, -alpha, ply + 1, stop_time)
+            else:
+                val = -self.negamax(state, depth - 1, -alpha - 1, -alpha, ply + 1, stop_time)
+                if alpha < val < beta and not self.timeout:
+                    val = -self.negamax(state, depth - 1, -beta, -alpha, ply + 1, stop_time)
+            state.unmake_move(*move, prev)
+
+            if self.timeout:
+                return 0
+
+            if val > best_val:
+                best_val = val
+                best_move = move
+            if val > alpha:
+                alpha = val
+            if alpha >= beta:
+                if move != self.killers[ply][0]:
+                    self.killers[ply][1] = self.killers[ply][0]
+                    self.killers[ply][0] = move
+                self.history[state.turn][move[0]][move[1]] += depth * depth
+                break
+
+        if len(self.tt) > 2_000_000:
+            self.tt.clear()
+        flag = 0 if alpha_orig < best_val < beta else (1 if best_val >= beta else 2)
+        self.tt[state.zobrist] = (depth, flag, best_val, best_move)
+        return best_val
+
+    def solve(self, state, stop_time):
+        self.nodes = 0
+        self.timeout = False
+        moves = state.get_moves()
+        if len(moves) == 1:
+            return moves[0], 1, 1, 0
+
+        best_move = moves[0]
+        completed_depth = 0
+        best_score = 0
+
+        for depth in range(1, 82):
+            val = self.negamax(state, depth, -INF, INF, 0, stop_time)
+            if self.timeout:
+                break
+            entry = self.tt.get(state.zobrist)
+            if entry and entry[3] is not None:
+                best_move = entry[3]
+            completed_depth = depth
+            best_score = val
+            if abs(val) >= WIN_VAL - 100:
+                break
+
+        return best_move, completed_depth, self.nodes, best_score
+
+
+# ==============================================================================
+# 5. HYBRID GRANDMASTER ENGINE & CLI INTERFACE
+# ==============================================================================
+
+class UltimateHybridEngine:
+    def __init__(self):
+        self.mcts = MCTSBrain()
+        self.solver = AlphaBetaSolver()
+
+    def choose_move(self, state, time_limit=4.0):
+        # Opening Book Theory (works regardless of whether Engine is X or O)
+        if state.ply == 0:
+            return (4, 4), "BOOK (Optimal Center Opening)"
+        if state.ply == 1 and state.active == 4:
+            for c in (0, 2, 6, 8):
+                if not ((state.p0[4] | state.p1[4]) & (1 << c)):
+                    return (4, c), "BOOK (Optimal Corner Counter)"
+
+        stop_time = time.perf_counter() + time_limit
+        empty = state.empty_cells_count()
+
+        if empty <= 28:
+            move, depth, nodes, score = self.solver.solve(state, stop_time)
+            return move, f"EXACT SOLVER | Depth {depth} | Nodes {nodes:,} | Eval {score:+d}"
+        else:
+            ab_budget = time.perf_counter() + (time_limit * 0.30)
+            ab_move, depth, nodes, score = self.solver.solve(state, ab_budget)
+            if abs(score) >= WIN_VAL - 100:
+                return ab_move, f"FORCED MATE | Depth {depth} | Eval {score:+d}"
+
+            mcts_move, sims = self.mcts.search(state, stop_time)
+            return mcts_move, f"HYBRID MCTS+AB | Sims {sims:,} | AB-Depth {depth}"
+
+
+def print_board(state, human_char, ai_char):
+    x_owner = "You" if human_char == 'X' else "Engine"
+    o_owner = "You" if human_char == 'O' else "Engine"
+
+    print("\n" + "=" * 35)
+    print(f"   X = {x_owner:<7} |   O = {o_owner}")
+    print("=" * 35)
+    for big_r in range(3):
+        for small_r in range(3):
+            row = []
+            for big_c in range(3):
+                b = big_r * 3 + big_c
+                cells = []
+                for small_c in range(3):
+                    bit = 1 << (small_r * 3 + small_c)
+                    if state.p0[b] & bit:
+                        cells.append('X')
+                    elif state.p1[b] & bit:
+                        cells.append('O')
+                    else:
+                        cells.append('.')
+                row.append(" ".join(cells))
+            print("  " + " | ".join(row))
+        if big_r < 2:
+            print("  " + "-" * 25)
+    print("=" * 35)
+
+
+def main():
+    engine = UltimateHybridEngine()
+
+    print("=== HYBRID PUCT-MCTS + EXACT SOLVER ULTIMATE TIC-TAC-TOE ===")
+
+    # 1. Choose your letter
+    while True:
+        human_char = input("Choose your letter [X/O]: ").strip().upper()
+        if human_char in ('X', 'O'):
+            break
+        print("Please enter X or O.")
+
+    ai_char = 'O' if human_char == 'X' else 'X'
+    human_turn = 0 if human_char == 'X' else 1
+    ai_turn = 1 - human_turn
+
+    # 2. Choose who goes 1st
+    while True:
+        order = input("Who goes 1st? [1 = You, 2 = Engine]: ").strip()
+        if order in ('1', '2'):
+            break
+        print("Please enter 1 or 2.")
+
+    starting_turn = human_turn if order == '1' else ai_turn
+    state = UltraState(starting_turn=starting_turn)
+    think_time = 4.0  # Seconds per move
+
+    print(f"\nMatch Setup: You = {human_char} | Engine = {ai_char}")
+    print(f"{'You (' + human_char + ')' if order == '1' else 'Engine (' + ai_char + ')'} go 1st!")
+
+    while state.is_terminal() is None:
+        print_board(state, human_char, ai_char)
+        valid = state.get_moves()
+
+        if state.turn == human_turn:
+            active_str = str(state.active) if state.active < 9 else "ANY (Free Choice)"
+            print(f"Your turn ({human_char}) | Active board: {active_str}")
+            while True:
+                try:
+                    b, c = map(int, input("Your move (board cell 0-8): ").split())
+                    if (b, c) in valid:
+                        state.make_move(b, c)
+                        break
+                    print("Illegal move. Check the active board and empty spaces.")
+                except ValueError:
+                    print("Format: 'board cell' (two numbers 0-8 separated by space, e.g., '4 0').")
+        else:
+            print(f"Engine's turn ({ai_char}) — thinking...")
+            move, info = engine.choose_move(state, think_time)
+            print(f"Engine ({ai_char}) plays board {move[0]}, cell {move[1]} [{info}]")
+            state.make_move(*move)
+
+    print_board(state, human_char, ai_char)
+    res = state.is_terminal()
+    if res == 1:
+        winner = "You (X)" if human_char == 'X' else "Engine (X)"
+        print(f"Game Over — {winner} win!")
+    elif res == -1:
+        winner = "You (O)" if human_char == 'O' else "Engine (O)"
+        print(f"Game Over — {winner} win!")
+    else:
+        print("Game Over — It's a Draw!")
+
+
+if __name__ == "__main__":
+    main()
